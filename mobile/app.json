@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "YouScout",
+    "slug": "youscout",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "backgroundColor": "#000000",
+    "splash": {
+      "backgroundColor": "#000000"
+    },
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.youscout.app"
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow YouScout to access your videos to publish them."
+        }
+      ],
+      "expo-asset"
+    ]
+  }
+}

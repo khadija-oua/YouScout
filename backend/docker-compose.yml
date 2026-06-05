@@ -1,0 +1,173 @@
+name: youscout
+
+x-service-env: &service-env
+  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+  JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+
+services:
+  # ---------- Infrastructure ----------
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "15672:15672" # management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: youscout
+      POSTGRES_PASSWORD: youscout
+    volumes:
+      - ./infra/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U youscout"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001" # console UI
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  gateway:
+    image: traefik:v3.1
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+    ports:
+      - "8080:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  # ---------- Services ----------
+  identity:
+    build:
+      context: .
+      dockerfile: services/identity/Dockerfile
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://youscout:youscout@postgres:5432/youscout_identity
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.identity.rule=PathPrefix(`/identity`)"
+      - "traefik.http.routers.identity.middlewares=identity-strip"
+      - "traefik.http.middlewares.identity-strip.stripprefix.prefixes=/identity"
+      - "traefik.http.services.identity.loadbalancer.server.port=8000"
+
+  video:
+    build:
+      context: .
+      dockerfile: services/video/Dockerfile
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://youscout:youscout@postgres:5432/youscout_video
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: youscout-media
+      # Public host used only for presigned URLs (e.g. an ngrok tunnel to :9000).
+      # Leave unset for localhost; presigning then falls back to MINIO_ENDPOINT.
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-}
+      MINIO_PUBLIC_SECURE: ${MINIO_PUBLIC_SECURE:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.video.rule=PathPrefix(`/video`)"
+      - "traefik.http.routers.video.middlewares=video-strip"
+      - "traefik.http.middlewares.video-strip.stripprefix.prefixes=/video"
+      - "traefik.http.services.video.loadbalancer.server.port=8000"
+
+  engagement:
+    build:
+      context: .
+      dockerfile: services/engagement/Dockerfile
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://youscout:youscout@postgres:5432/youscout_engagement
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.engagement.rule=PathPrefix(`/engagement`)"
+      - "traefik.http.routers.engagement.middlewares=engagement-strip"
+      - "traefik.http.middlewares.engagement-strip.stripprefix.prefixes=/engagement"
+      - "traefik.http.services.engagement.loadbalancer.server.port=8000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: workers/video_processing/Dockerfile
+    environment:
+      <<: *service-env
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+
+  admin:
+    build:
+      context: .
+      dockerfile: services/admin/Dockerfile
+    environment:
+      <<: *service-env
+      DB_HOST: postgres
+      DB_NAME: youscout_admin
+      DB_USER: youscout
+      DB_PASSWORD: youscout
+      DJANGO_DEBUG: "true"
+      DJANGO_SUPERUSER_USERNAME: admin
+      DJANGO_SUPERUSER_EMAIL: admin@youscout.local
+      DJANGO_SUPERUSER_PASSWORD: admin
+    command: >
+      sh -c "python manage.py migrate &&
+             (python manage.py createsuperuser --noinput || true) &&
+             python manage.py runserver 0.0.0.0:8000"
+    ports:
+      - "8000:8000" # back-office UI (internal staff tooling, accessed directly)
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  admin-consumer:
+    build:
+      context: .
+      dockerfile: services/admin/Dockerfile
+    environment:
+      <<: *service-env
+      DB_HOST: postgres
+      DB_NAME: youscout_admin
+      DB_USER: youscout
+      DB_PASSWORD: youscout
+    command: sh -c "sleep 15 && python manage.py consume_events"
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      admin: { condition: service_started }
